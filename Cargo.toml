@@ -1,0 +1,16 @@
+[package]
+name = "airglobe"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+bevy = { version = "0.20.1", default-features = false, features = ["3d", "default_platform", "mouse", "png", "jpeg"] }
+bevy_egui = { version = "0.43.2", default-features = false, features = ["render", "default_fonts"] }
+directories = "6.0.0"
+rand = "0.10.5"
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "query", "rustls"] }
+rodio = { version = "0.23.0", default-features = false, features = ["playback", "mp3", "mp4", "vorbis"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = { version = "1.55.1", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
