@@ -1,4 +1,10 @@
-use std::{collections::HashSet, io, sync::Mutex, thread, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    io,
+    sync::{Mutex, OnceLock},
+    thread,
+    time::Duration,
+};
 
 use bevy::prelude::*;
 use rand::seq::SliceRandom;
@@ -45,6 +51,20 @@ pub struct DirectoryState {
     pub message: String,
 }
 
+#[derive(Resource, Default)]
+pub struct StationCatalog {
+    pub stations: Vec<Station>,
+    pub revision: u64,
+}
+
+#[derive(Resource, Default)]
+pub struct StationSelection {
+    pub center_uuid: Option<String>,
+    pub selected_uuid: Option<String>,
+    pub stations: Vec<Station>,
+    pub revision: u64,
+}
+
 impl Default for DirectoryState {
     fn default() -> Self {
         Self {
@@ -59,9 +79,12 @@ impl Default for DirectoryState {
 pub struct DirectoryEvents(Mutex<UnboundedReceiver<DirectoryEvent>>);
 
 enum DirectoryEvent {
-    CacheLoaded(usize),
+    CacheLoaded(Vec<Station>),
     RefreshStarted,
-    Refreshed { count: usize, server: String },
+    Refreshed {
+        stations: Vec<Station>,
+        server: String,
+    },
     Failed(String),
 }
 
@@ -73,6 +96,8 @@ struct ApiServer {
 pub fn start_service(mut commands: Commands) {
     let (sender, receiver) = mpsc::unbounded_channel();
     commands.insert_resource(DirectoryState::default());
+    commands.insert_resource(StationCatalog::default());
+    commands.insert_resource(StationSelection::default());
     commands.insert_resource(DirectoryEvents(Mutex::new(receiver)));
 
     let worker_events = sender.clone();
@@ -103,7 +128,11 @@ pub fn start_service(mut commands: Commands) {
     }
 }
 
-pub fn receive_events(events: Res<DirectoryEvents>, mut directory: ResMut<DirectoryState>) {
+pub fn receive_events(
+    events: Res<DirectoryEvents>,
+    mut directory: ResMut<DirectoryState>,
+    mut catalog: ResMut<StationCatalog>,
+) {
     let mut receiver = match events.0.lock() {
         Ok(receiver) => receiver,
         Err(_) => {
@@ -116,20 +145,27 @@ pub fn receive_events(events: Res<DirectoryEvents>, mut directory: ResMut<Direct
 
     loop {
         match receiver.try_recv() {
-            Ok(DirectoryEvent::CacheLoaded(count)) => {
-                directory.station_count = count;
-                if count > 0 {
-                    directory.message = format!("Loaded {count} mapped stations from this device.");
+            Ok(DirectoryEvent::CacheLoaded(stations)) => {
+                directory.station_count = stations.len();
+                if !stations.is_empty() {
+                    directory.message = format!(
+                        "Loaded {} mapped stations from this device.",
+                        stations.len()
+                    );
+                    catalog.stations = stations;
+                    catalog.revision = catalog.revision.wrapping_add(1);
                 }
             }
             Ok(DirectoryEvent::RefreshStarted) => {
                 directory.phase = DirectoryPhase::Refreshing;
                 directory.message = "Discovering Radio Browser servers…".to_owned();
             }
-            Ok(DirectoryEvent::Refreshed { count, server }) => {
+            Ok(DirectoryEvent::Refreshed { stations, server }) => {
                 directory.phase = DirectoryPhase::Ready;
-                directory.station_count = count;
+                directory.station_count = stations.len();
                 directory.message = format!("Updated from {server}.");
+                catalog.stations = stations;
+                catalog.revision = catalog.revision.wrapping_add(1);
             }
             Ok(DirectoryEvent::Failed(message)) => {
                 directory.phase = DirectoryPhase::Offline;
@@ -160,8 +196,14 @@ pub fn receive_events(events: Res<DirectoryEvents>, mut directory: ResMut<Direct
 
 async fn refresh_service(events: UnboundedSender<DirectoryEvent>) -> AppResult<()> {
     let mut store = StationStore::open()?;
-    let cached_count = store.station_count()?;
-    let _ = events.send(DirectoryEvent::CacheLoaded(cached_count));
+    let mut cached_stations = store.load_stations()?;
+    let skipped_cached = remove_country_mismatches(&mut cached_stations);
+    if skipped_cached > 0 {
+        bevy::log::warn!(
+            "Ignored {skipped_cached} cached stations with coordinates far outside their reported country."
+        );
+    }
+    let _ = events.send(DirectoryEvent::CacheLoaded(cached_stations));
     let _ = events.send(DirectoryEvent::RefreshStarted);
 
     let client = Client::builder()
@@ -172,10 +214,7 @@ async fn refresh_service(events: UnboundedSender<DirectoryEvent>) -> AppResult<(
         .build()?;
     let (server, stations) = fetch_stations(&client).await?;
     store.replace_stations(&stations)?;
-    let _ = events.send(DirectoryEvent::Refreshed {
-        count: stations.len(),
-        server,
-    });
+    let _ = events.send(DirectoryEvent::Refreshed { stations, server });
     Ok(())
 }
 
@@ -268,7 +307,14 @@ async fn fetch_from_server(client: &Client, server: &Url) -> AppResult<Vec<Stati
 }
 
 fn parse_stations(raw_stations: &[Value]) -> Vec<Station> {
-    raw_stations.iter().filter_map(parse_station).collect()
+    let mut stations = raw_stations.iter().filter_map(parse_station).collect();
+    let skipped = remove_country_mismatches(&mut stations);
+    if skipped > 0 {
+        bevy::log::warn!(
+            "Ignored {skipped} stations with coordinates far outside their reported country."
+        );
+    }
+    stations
 }
 
 fn parse_station(value: &Value) -> Option<Station> {
@@ -316,6 +362,112 @@ fn string_field(value: &Value, key: &str) -> String {
         .unwrap_or_default()
         .trim()
         .to_owned()
+}
+
+fn remove_country_mismatches(stations: &mut Vec<Station>) -> usize {
+    let original_len = stations.len();
+    stations.retain(country_bounds_match);
+    original_len - stations.len()
+}
+
+fn country_bounds_match(station: &Station) -> bool {
+    let code = station.country_code.to_ascii_uppercase();
+    let Some(bounds) = country_bounds().get(&code) else {
+        return true;
+    };
+
+    const ISLAND_AND_BORDER_TOLERANCE_DEGREES: f64 = 1.0;
+    station.longitude >= bounds.min_longitude - ISLAND_AND_BORDER_TOLERANCE_DEGREES
+        && station.longitude <= bounds.max_longitude + ISLAND_AND_BORDER_TOLERANCE_DEGREES
+        && station.latitude >= bounds.min_latitude - ISLAND_AND_BORDER_TOLERANCE_DEGREES
+        && station.latitude <= bounds.max_latitude + ISLAND_AND_BORDER_TOLERANCE_DEGREES
+}
+
+#[derive(Clone, Copy)]
+struct CountryBounds {
+    min_longitude: f64,
+    max_longitude: f64,
+    min_latitude: f64,
+    max_latitude: f64,
+}
+
+impl CountryBounds {
+    fn include(&mut self, longitude: f64, latitude: f64) {
+        self.min_longitude = self.min_longitude.min(longitude);
+        self.max_longitude = self.max_longitude.max(longitude);
+        self.min_latitude = self.min_latitude.min(latitude);
+        self.max_latitude = self.max_latitude.max(latitude);
+    }
+}
+
+fn country_bounds() -> &'static HashMap<String, CountryBounds> {
+    static COUNTRY_BOUNDS: OnceLock<HashMap<String, CountryBounds>> = OnceLock::new();
+    COUNTRY_BOUNDS.get_or_init(|| {
+        let boundaries: Value =
+            serde_json::from_str(include_str!("../assets/ne_110m_admin_0_countries.geojson"))
+                .expect("embedded Natural Earth country boundaries must be valid JSON");
+        let features = boundaries
+            .get("features")
+            .and_then(Value::as_array)
+            .expect("embedded Natural Earth data must contain country features");
+
+        let mut countries = HashMap::new();
+        for feature in features {
+            let Some(code) = feature
+                .get("properties")
+                .and_then(|properties| properties.get("ISO_A2_EH"))
+                .and_then(Value::as_str)
+                .filter(|code| code.len() == 2)
+            else {
+                continue;
+            };
+            let Some(coordinates) = feature
+                .get("geometry")
+                .and_then(|geometry| geometry.get("coordinates"))
+            else {
+                continue;
+            };
+            let mut bounds = None;
+            collect_coordinate_bounds(coordinates, &mut bounds);
+            let Some(bounds) = bounds else {
+                continue;
+            };
+
+            countries
+                .entry(code.to_owned())
+                .and_modify(|existing: &mut CountryBounds| {
+                    existing.include(bounds.min_longitude, bounds.min_latitude);
+                    existing.include(bounds.max_longitude, bounds.max_latitude);
+                })
+                .or_insert(bounds);
+        }
+        countries
+    })
+}
+
+fn collect_coordinate_bounds(coordinates: &Value, bounds: &mut Option<CountryBounds>) {
+    let Some(values) = coordinates.as_array() else {
+        return;
+    };
+    if values.len() >= 2 {
+        if let (Some(longitude), Some(latitude)) = (values[0].as_f64(), values[1].as_f64()) {
+            match bounds {
+                Some(bounds) => bounds.include(longitude, latitude),
+                None => {
+                    *bounds = Some(CountryBounds {
+                        min_longitude: longitude,
+                        max_longitude: longitude,
+                        min_latitude: latitude,
+                        max_latitude: latitude,
+                    });
+                }
+            }
+            return;
+        }
+    }
+    for value in values {
+        collect_coordinate_bounds(value, bounds);
+    }
 }
 
 #[cfg(test)]
@@ -370,5 +522,33 @@ mod tests {
         assert_eq!(stations.len(), 1);
         assert_eq!(stations[0].uuid, "good");
         assert_eq!(stations[0].latitude, 48.2);
+    }
+
+    #[test]
+    fn rejects_coordinates_far_outside_the_reported_country() {
+        let raw = vec![
+            json!({
+                "stationuuid": "philippines",
+                "name": "Manila radio",
+                "url": "https://radio.example/live",
+                "countrycode": "PH",
+                "geo_lat": 12.8797,
+                "geo_long": 121.774,
+                "lastcheckok": 1
+            }),
+            json!({
+                "stationuuid": "misplaced",
+                "name": "Misplaced Philippines radio",
+                "url": "https://radio.example/misplaced",
+                "countrycode": "PH",
+                "geo_lat": -15.0,
+                "geo_long": -47.0,
+                "lastcheckok": 1
+            }),
+        ];
+
+        let stations = parse_stations(&raw);
+        assert_eq!(stations.len(), 1);
+        assert_eq!(stations[0].uuid, "philippines");
     }
 }

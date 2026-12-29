@@ -1,0 +1,19 @@
+Made with Natural Earth.
+
+The 4096x2048 country texture uses Natural Earth 1:50m Admin 0 Countries
+geometry. Natural Earth data is public domain.
+
+Source:
+https://www.naturalearthdata.com/downloads/50m-cultural-vectors/50m-admin-0-countries/
+
+GeoJSON source file:
+ne_50m_admin_0_countries.geojson
+
+The station country-extent check also uses Natural Earth 1:110m Admin 0
+Countries geometry, which is public domain.
+
+Source:
+https://www.naturalearthdata.com/downloads/110m-cultural-vectors/110m-admin-0-countries/
+
+GeoJSON source file:
+ne_110m_admin_0_countries.geojson

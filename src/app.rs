@@ -1,7 +1,7 @@
 use bevy::prelude::*;
 use bevy_egui::{EguiPlugin, EguiPrimaryContextPass};
 
-use crate::{globe, stations, ui};
+use crate::{globe, playback, saved, stations, ui};
 
 pub fn run() {
     App::new()
@@ -15,8 +15,27 @@ pub fn run() {
             ..default()
         }))
         .add_plugins(EguiPlugin::default())
-        .add_systems(Startup, (globe::spawn, stations::start_service))
-        .add_systems(Update, (globe::rotate, stations::receive_events))
+        .add_systems(
+            Startup,
+            (
+                globe::spawn,
+                stations::start_service,
+                playback::start_service,
+                saved::start_service,
+            ),
+        )
+        .add_systems(
+            Update,
+            (
+                globe::rotate,
+                stations::receive_events,
+                globe::update_selection,
+                globe::sync_markers,
+                saved::receive_events,
+                playback::receive_events,
+            )
+                .chain(),
+        )
         .add_systems(EguiPrimaryContextPass, ui::draw)
         .run();
 }

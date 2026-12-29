@@ -7,7 +7,7 @@ use std::{
 
 use reqwest::{Client, Response, Url, header::CONTENT_TYPE};
 use tokio::{
-    sync::mpsc::{self, Receiver, Sender},
+    sync::mpsc::{self, Receiver, Sender, UnboundedReceiver, UnboundedSender},
     task::JoinHandle,
     time::timeout,
 };
@@ -22,6 +22,7 @@ const BUFFERED_CHUNKS: usize = 8;
 pub struct StreamPlayback {
     pub reader: StreamReader,
     pub forwarder: JoinHandle<AppResult<()>>,
+    pub metadata: UnboundedReceiver<String>,
     pub url: Url,
 }
 
@@ -101,12 +102,21 @@ pub async fn open_stream(client: &Client, mut url: Url) -> AppResult<StreamPlayb
             "Playlist nesting exceeds the supported limit.",
         )
     })?;
+    let metadata_interval = response
+        .headers()
+        .get("icy-metaint")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|interval| *interval > 0);
+    let mut stripper = IcyStripper::new(metadata_interval);
+    let (metadata_sender, metadata) = mpsc::unbounded_channel();
     let first_chunk = next_chunk(&mut response).await?.ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::UnexpectedEof,
             "Station returned no audio data.",
         )
     })?;
+    let first_chunk = stripper.process(&first_chunk, &metadata_sender);
     let stream_url = response.url().clone();
     let (sender, receiver) = mpsc::channel(BUFFERED_CHUNKS);
     sender
@@ -114,7 +124,7 @@ pub async fn open_stream(client: &Client, mut url: Url) -> AppResult<StreamPlayb
         .await
         .map_err(|_| io::Error::other("Audio decoder stopped before playback started."))?;
 
-    let forwarder = tokio::spawn(forward_stream(response, sender));
+    let forwarder = tokio::spawn(forward_stream(response, sender, stripper, metadata_sender));
     Ok(StreamPlayback {
         reader: StreamReader {
             receiver: Mutex::new(receiver),
@@ -122,12 +132,18 @@ pub async fn open_stream(client: &Client, mut url: Url) -> AppResult<StreamPlayb
             offset: 0,
         },
         forwarder,
+        metadata,
         url: stream_url,
     })
 }
 
 async fn request(client: &Client, url: &Url) -> AppResult<Response> {
-    match timeout(READ_TIMEOUT, client.get(url.clone()).send()).await {
+    match timeout(
+        READ_TIMEOUT,
+        client.get(url.clone()).header("Icy-MetaData", "1").send(),
+    )
+    .await
+    {
         Ok(result) => Ok(result?),
         Err(_) => Err(io::Error::new(
             io::ErrorKind::TimedOut,
@@ -166,11 +182,14 @@ async fn read_playlist(mut response: Response) -> AppResult<String> {
 async fn forward_stream(
     mut response: Response,
     sender: Sender<Result<Vec<u8>, String>>,
+    mut stripper: IcyStripper,
+    metadata_sender: UnboundedSender<String>,
 ) -> AppResult<()> {
     loop {
         match next_chunk(&mut response).await {
             Ok(Some(chunk)) => {
-                if sender.send(Ok(chunk)).await.is_err() {
+                let audio = stripper.process(&chunk, &metadata_sender);
+                if sender.send(Ok(audio)).await.is_err() {
                     return Ok(());
                 }
             }
@@ -182,6 +201,90 @@ async fn forward_stream(
             }
         }
     }
+}
+
+struct IcyStripper {
+    interval: usize,
+    state: IcyState,
+    metadata: Vec<u8>,
+}
+
+#[derive(Clone, Copy)]
+enum IcyState {
+    Audio(usize),
+    MetadataLength,
+    Metadata(usize),
+}
+
+impl IcyStripper {
+    fn new(interval: Option<usize>) -> Self {
+        let interval = interval.unwrap_or(usize::MAX);
+        Self {
+            interval,
+            state: IcyState::Audio(interval),
+            metadata: Vec::new(),
+        }
+    }
+
+    fn process(&mut self, input: &[u8], metadata_sender: &UnboundedSender<String>) -> Vec<u8> {
+        let mut audio = Vec::with_capacity(input.len());
+        let mut offset = 0;
+        while offset < input.len() {
+            match self.state {
+                IcyState::Audio(0) => self.state = IcyState::MetadataLength,
+                IcyState::Audio(remaining) => {
+                    let count = remaining.min(input.len() - offset);
+                    audio.extend_from_slice(&input[offset..offset + count]);
+                    offset += count;
+                    self.state = IcyState::Audio(remaining - count);
+                }
+                IcyState::MetadataLength => {
+                    let metadata_length = usize::from(input[offset]) * 16;
+                    offset += 1;
+                    self.metadata.clear();
+                    self.state = if metadata_length == 0 {
+                        IcyState::Audio(self.interval)
+                    } else {
+                        IcyState::Metadata(metadata_length)
+                    };
+                }
+                IcyState::Metadata(remaining) => {
+                    let count = remaining.min(input.len() - offset);
+                    self.metadata
+                        .extend_from_slice(&input[offset..offset + count]);
+                    offset += count;
+                    if count == remaining {
+                        if let Some(title) = parse_icy_title(&self.metadata) {
+                            let _ = metadata_sender.send(title);
+                        }
+                        self.metadata.clear();
+                        self.state = IcyState::Audio(self.interval);
+                    } else {
+                        self.state = IcyState::Metadata(remaining - count);
+                    }
+                }
+            }
+        }
+        audio
+    }
+}
+
+fn parse_icy_title(metadata: &[u8]) -> Option<String> {
+    let metadata = String::from_utf8_lossy(metadata);
+    metadata.split(';').find_map(|field| {
+        let (key, value) = field.split_once('=')?;
+        if !key.trim().eq_ignore_ascii_case("StreamTitle") {
+            return None;
+        }
+        let title = value
+            .trim()
+            .trim_matches('\0')
+            .trim()
+            .trim_matches(['\'', '"'])
+            .trim()
+            .to_owned();
+        (!title.is_empty()).then_some(title)
+    })
 }
 
 fn is_playlist(url: &Url, response: &Response) -> bool {
@@ -263,7 +366,9 @@ fn parse_playlist(base: &Url, text: &str) -> AppResult<Url> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_playlist;
+    use tokio::sync::mpsc;
+
+    use super::{IcyStripper, parse_playlist};
     use reqwest::Url;
 
     #[test]
@@ -297,5 +402,17 @@ mod tests {
                 .to_string(),
             "HLS playlists are not supported yet."
         );
+    }
+
+    #[test]
+    fn icy_metadata_is_removed_and_title_survives_chunk_boundaries() {
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let mut stripper = IcyStripper::new(Some(4));
+        let first = stripper.process(b"ABCD\x02StreamTi", &sender);
+        let second = stripper.process(b"tle='Now Playing';\0\0\0\0\0\0EFGH", &sender);
+
+        assert_eq!(first, b"ABCD");
+        assert_eq!(second, b"EFGH");
+        assert_eq!(receiver.try_recv().unwrap(), "Now Playing");
     }
 }
